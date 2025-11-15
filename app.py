@@ -8,16 +8,17 @@
 from flask import Flask, render_template, Response, stream_with_context, Request
 from io import BytesIO
 
+import time
 import cv2
 import numpy as np
 import requests
-import torch
-import torch.nn.functional as F
+#import torch
+#import torch.nn.functional as F
 
 app = Flask(__name__)
 
 # IP Address
-_URL = 'http://192.168.0.167'
+_URL = 'http://192.168.0.167' # Change to your ESP32 IP address
 # Default Streaming Port
 _PORT = '81'
 # Default streaming route
@@ -26,51 +27,116 @@ SEP = ':'
 
 stream_url = ''.join([_URL,SEP,_PORT,_ST])
 
+# Background subtraction model MOG2
+backSub= cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=16, detectShadows=True   );
+
+# Métodos de mejora de iluminacion
+
+# Ecualización de histograma
+
+
+def equalize_hist_bgr(img_bgr):
+    ycrcb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2YCrCb)
+    y, cr, cb = cv2.split(ycrcb)
+    y_eq = cv2.equalizeHist(y)
+    return cv2.cvtColor(cv2.merge([y_eq, cr, cb]), cv2.COLOR_YCrCb2BGR)
+
+# CLAHE (Contrast Limited Adaptive Histogram Equalization).
+
+def clahe_bgr(img_bgr, clip=2.0, tiles=(8, 8)):
+    ycrcb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2YCrCb)
+    y, cr, cb = cv2.split(ycrcb)
+    clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=tiles)
+    y_clahe = clahe.apply(y)
+    return cv2.cvtColor(cv2.merge([y_clahe, cr, cb]), cv2.COLOR_YCrCb2BGR)
+
+# Corrección Gamma.
+def gamma_correction(img_bgr, gamma=1.5):
+    inv = 1.0 / max(gamma, 1e-6)
+    table = np.array([(i / 255.0) ** inv * 255 for i in range(256)]).astype('uint8')
+    return cv2.LUT(img_bgr, table)
+
+# Inserta el valor de FPS en la imagen original.
+def put_fps(frame_bgr, fps):
+    txt = f"FPS: {fps:.1f}"
+    return cv2.putText(frame_bgr, txt, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
+
+# Convierte una imagen en escala de grises a formato BGR.
+def to_bgr(img):
+    if len(img.shape) == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    return img
+
+# Asegura que la imagen tenga el tamaño objetivo.
+def ensure_size(img, target_hw):
+    h, w = target_hw
+    return cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+
+# Construye un mosaico con varias imágenes BGR.
+# Organiza las imágenes en filas y columnas (por defecto 3 columnas).
+
+def make_mosaic(images_bgr, cols=3):
+    n = len(images_bgr)
+    rows = (n + cols - 1) // cols
+    h0, w0 = images_bgr[0].shape[:2]
+    target_hw = (h0, w0)
+    grid = []
+    idx = 0
+    for r in range(rows):
+        row_imgs = []
+        for c in range(cols):
+            if idx < n:
+                row_imgs.append(ensure_size(images_bgr[idx], target_hw))
+            else:
+                row_imgs.append(np.zeros((h0, w0, 3), dtype=np.uint8))
+            idx += 1
+        grid.append(np.hstack(row_imgs))
+    return np.vstack(grid)
+
+
 # Method to capture the video generated from the ESP32-XIAO-S3 mini cam
 def video_capture():
-    res = requests.get(stream_url, stream=True)
-
-    median_mask = torch.ones(3, 3, dtype = torch.float32)/9.0
-
-    kernel = median_mask.unsqueeze(0).unsqueeze(0)
-    convolved_output = None
-    img_output = None
+    res = requests.get(stream_url, stream=True, timeout=10)
+    prev_t = time.time()
+    fps = 0.0
+    alpha = 0.2
 
     for chunk in res.iter_content(chunk_size=100000):
 
         if len(chunk) > 100:
             try:
                 img_data = BytesIO(chunk)
-                cv_img = cv2.imdecode(np.frombuffer(img_data.read(), np.uint8), 1)
-                gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
-                N = 537
-                height, width = gray.shape
+                frame_bgr = cv2.imdecode(np.frombuffer(img_data.read(), np.uint8), cv2.IMREAD_COLOR)
+                if frame_bgr is None:
+                    continue
 
-                noise = np.full((height, width), 0, dtype=np.uint8)
-                random_positions = (np.random.randint(0, height, N), np.random.randint(0, width, N))
-                
-                noise[random_positions[0], random_positions[1]] = 255
+                # FPS
+                now = time.time()
+                dt = max(now - prev_t, 1e-6)
+                inst_fps = 1.0 / dt
+                fps = alpha * inst_fps + (1 - alpha) * fps
+                prev_t = now
 
-                noise_image = cv2.bitwise_or(gray, noise)
+                # Background Subtraction
+                fgMask = backSub.apply(frame_bgr)
+                _, fgMask_bin = cv2.threshold(fgMask, 200, 255, cv2.THRESH_BINARY)
+                foreground_bgr = cv2.bitwise_and(frame_bgr, frame_bgr, mask=fgMask_bin)
 
-                img_tensor = torch.from_numpy(noise_image.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+                # Filtros
+                hist_eq_bgr = equalize_hist_bgr(frame_bgr)
+                clahe_img_bgr = clahe_bgr(frame_bgr, clip=2.5, tiles=(8, 8))
+                gamma_bgr = gamma_correction(frame_bgr, gamma=1.6)
 
-                convolved_output = F.conv2d(
-                    input = img_tensor,
-                    weight = kernel,
-                    padding = 1,
-                    bias = None
-                )
+                # Paneles
+                mask_bgr = to_bgr(fgMask_bin)
+                gray_bgr = to_bgr(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY))
+                orig_with_fps = put_fps(frame_bgr.copy(), fps)
 
-                img_output = convolved_output.cpu().numpy().squeeze()
-                img_output = cv2.convertScaleAbs(img_output)
+                h, w = orig_with_fps.shape[:2]
+                imgs = [orig_with_fps, mask_bgr, foreground_bgr, hist_eq_bgr, clahe_img_bgr, gamma_bgr]
+                mosaic = make_mosaic([ensure_size(to_bgr(i), (h, w)) for i in imgs], cols=3)
 
-                total_image = np.zeros((height, width * 3), dtype=np.uint8)
-                total_image[:, :width] = gray
-                total_image[:, width:width*2] = noise_image
-                total_image[:, width*2:] = img_output
-
-                (flag, encodedImage) = cv2.imencode(".jpg", total_image)
+                (flag, encodedImage) = cv2.imencode(".jpg", mosaic)
                 if not flag:
                     continue
 
