@@ -17,7 +17,7 @@ import torch.nn.functional as F
 app = Flask(__name__)
 
 # IP Address
-_URL = 'http://10.0.0.11'
+_URL = 'http://192.168.0.167'
 # Default Streaming Port
 _PORT = '81'
 # Default streaming route
