@@ -1,19 +1,19 @@
 
-# Author: vlarobbyk
+# Author: merchan
 # Version: 1.0
 # Date: 2024-10-20
 # Description: A simple example to process video captured by the ESP32-XIAO-S3 or ESP32-CAM-MB in Flask.
 # Updated: 2025-08-11
 
-from flask import Flask, render_template, Response, stream_with_context, Request
+from flask import Flask, render_template, Response, stream_with_context, Request, request
 from io import BytesIO
 
 import time
 import cv2
 import numpy as np
 import requests
-#import torch
-#import torch.nn.functional as F
+import torch
+import torch.nn.functional as F
 
 app = Flask(__name__)
 
@@ -27,45 +27,17 @@ SEP = ':'
 
 stream_url = ''.join([_URL,SEP,_PORT,_ST])
 
-# Background subtraction model MOG2
-backSub= cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=16, detectShadows=True   );
-
-# Métodos de mejora de iluminacion
-
-# Ecualización de histograma
-
-
-def equalize_hist_bgr(img_bgr):
-    ycrcb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2YCrCb)
-    y, cr, cb = cv2.split(ycrcb)
-    y_eq = cv2.equalizeHist(y)
-    return cv2.cvtColor(cv2.merge([y_eq, cr, cb]), cv2.COLOR_YCrCb2BGR)
-
-# CLAHE (Contrast Limited Adaptive Histogram Equalization).
-
-def clahe_bgr(img_bgr, clip=2.0, tiles=(8, 8)):
-    ycrcb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2YCrCb)
-    y, cr, cb = cv2.split(ycrcb)
-    clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=tiles)
-    y_clahe = clahe.apply(y)
-    return cv2.cvtColor(cv2.merge([y_clahe, cr, cb]), cv2.COLOR_YCrCb2BGR)
-
-# Corrección Gamma.
-def gamma_correction(img_bgr, gamma=1.5):
-    inv = 1.0 / max(gamma, 1e-6)
-    table = np.array([(i / 255.0) ** inv * 255 for i in range(256)]).astype('uint8')
-    return cv2.LUT(img_bgr, table)
-
-# Inserta el valor de FPS en la imagen original.
-def put_fps(frame_bgr, fps):
-    txt = f"FPS: {fps:.1f}"
-    return cv2.putText(frame_bgr, txt, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
 
 # Convierte una imagen en escala de grises a formato BGR.
 def to_bgr(img):
     if len(img.shape) == 2:
         return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     return img
+
+# Añade una etiqueta de texto sobre la imagen (nombre del filtro aplicado).
+def label_image(img_bgr, text):
+    return cv2.putText(img_bgr.copy(), text, (10, 24),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
 
 # Asegura que la imagen tenga el tamaño objetivo.
 def ensure_size(img, target_hw):
@@ -75,7 +47,8 @@ def ensure_size(img, target_hw):
 # Construye un mosaico con varias imágenes BGR.
 # Organiza las imágenes en filas y columnas (por defecto 3 columnas).
 
-def make_mosaic(images_bgr, cols=3):
+"""
+def make_mosaic(images_bgr, cols=5):
     n = len(images_bgr)
     rows = (n + cols - 1) // cols
     h0, w0 = images_bgr[0].shape[:2]
@@ -88,14 +61,110 @@ def make_mosaic(images_bgr, cols=3):
             if idx < n:
                 row_imgs.append(ensure_size(images_bgr[idx], target_hw))
             else:
-                row_imgs.append(np.zeros((h0, w0, 3), dtype=np.uint8))
+                row_imgs.append(np.zeros((h0, w0, 5), dtype=np.uint8))
             idx += 1
         grid.append(np.hstack(row_imgs))
     return np.vstack(grid)
+"""
+
+# Ruido Gaussiano
+def add_gaussian_noise(img_bgr, mean=0.0, std=10.0):
+    # Añade ruido N(mean, std^2) por canal
+    noise = np.random.normal(mean, std, img_bgr.shape).astype(np.float32)
+    noisy = img_bgr.astype(np.float32) + noise
+    return np.clip(noisy, 0, 255).astype(np.uint8)
+
+# Ruido Speckle
+def add_speckle_noise(img_bgr, var=0.01):
+    # Speckle: multiplicativo
+    noise = np.random.normal(0.0, np.sqrt(var), img_bgr.shape).astype(np.float32)
+    noisy = img_bgr.astype(np.float32) + img_bgr.astype(np.float32) * noise
+    return np.clip(noisy, 0, 255).astype(np.uint8)
+
+#  Filtros OpenCV 
+#  filtro de la mediana
+def filter_median(img_bgr, k=3):
+    k = max(3, int(k) | 1)  # impar >=3
+    return cv2.medianBlur(img_bgr, k)
+
+# filtro blur
+def filter_blur(img_bgr, k=3):
+    k = max(3, int(k) | 1)
+    return cv2.blur(img_bgr, (k, k))
+
+# filtro gaussiano
+def filter_gaussian(img_bgr, k=5, sigma=1.0):
+    k = max(3, int(k) | 1)
+    return cv2.GaussianBlur(img_bgr, (k, k), sigmaX=float(sigma), sigmaY=float(sigma))
+
+# Filtro PyTorch 
+# Usamos un kernel Gaussiano 5x5 (convolución 2D) para suavizado 
+def filter_torch_gaussian(img_bgr):
+    # Convertir a tensor [1, C, H, W]
+    img = torch.from_numpy(img_bgr.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)
+    # Kernel gaussiano 5x5 (sigma ~1)
+    g = np.array([
+        [1, 4, 6, 4, 1],
+        [4,16,24,16, 4],
+        [6,24,36,24, 6],
+        [4,16,24,16, 4],
+        [1, 4, 6, 4, 1]
+    ], dtype=np.float32)
+    g = g / g.sum()
+    kernel = torch.from_numpy(g).unsqueeze(0).unsqueeze(0)  # [1,1,5,5]
+    # Aplicamos separadamente a cada canal (C=3)
+    out_channels = []
+    for c in range(3):
+        ch = img[:, c:c+1, :, :]  # [1,1,H,W]
+        conv = F.conv2d(ch, kernel, padding=2)
+        out_channels.append(conv)
+    out = torch.cat(out_channels, dim=1)  # [1,3,H,W]
+    out = (out.squeeze(0).permute(1, 2, 0).numpy() * 255.0).astype(np.uint8)
+    return out
+
+# Bordes 
+def edges_sobel(img_bgr):
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    sx = cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)
+    sy = cv2.Sobel(gray, cv2.CV_16S, 0, 1, ksize=3)
+    mag = cv2.magnitude(sx.astype(np.float32), sy.astype(np.float32))
+    mag = np.clip(mag, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(mag, cv2.COLOR_GRAY2BGR)
+
+def edges_canny(img_bgr):
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 80, 160)
+    return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+
+def make_canvas_copyto(images_bgr, cols=5):
+    """
+    Construye un lienzo con las imágenes usando copyTo (equivalente en Python).
+    - images_bgr: lista de imágenes BGR
+    - cols: número de columnas
+    """
+    n = len(images_bgr)
+    h, w = images_bgr[0].shape[:2]
+    rows = (n + cols - 1) // cols
+
+    # Lienzo vacío negro
+    canvas = np.zeros((rows * h, cols * w, 3), dtype=np.uint8)
+
+    idx = 0
+    for r in range(rows):
+        for c in range(cols):
+            if idx < n:
+                img = ensure_size(images_bgr[idx], (h, w))
+                # Región destino en el lienzo
+                y, x = r * h, c * w
+                # Copiar imagen en la región
+                canvas[y:y+h, x:x+w] = img
+            idx += 1
+    return canvas
+
 
 
 # Method to capture the video generated from the ESP32-XIAO-S3 mini cam
-def video_capture():
+def video_capture(params):
     res = requests.get(stream_url, stream=True, timeout=10)
     prev_t = time.time()
     fps = 0.0
@@ -110,31 +179,61 @@ def video_capture():
                 if frame_bgr is None:
                     continue
 
-                # FPS
-                now = time.time()
-                dt = max(now - prev_t, 1e-6)
-                inst_fps = 1.0 / dt
-                fps = alpha * inst_fps + (1 - alpha) * fps
-                prev_t = now
+                 # Inyección de ruido controlado
+                noisy_gauss = add_gaussian_noise(frame_bgr, mean=params['g_mean'], std=params['g_std'])
+                noisy_speck = add_speckle_noise(frame_bgr, var=params['s_var'])
 
-                # Background Subtraction
-                fgMask = backSub.apply(frame_bgr)
-                _, fgMask_bin = cv2.threshold(fgMask, 200, 255, cv2.THRESH_BINARY)
-                foreground_bgr = cv2.bitwise_and(frame_bgr, frame_bgr, mask=fgMask_bin)
+                # Filtros de reducción
+                med_g = filter_median(noisy_gauss, k=params['k_med'])
+                blur_g = filter_blur(noisy_gauss, k=params['k_blur'])
+                gauss_g = filter_gaussian(noisy_gauss, k=params['k_gauss'], sigma=params['sigma_gauss'])
 
-                # Filtros
-                hist_eq_bgr = equalize_hist_bgr(frame_bgr)
-                clahe_img_bgr = clahe_bgr(frame_bgr, clip=2.5, tiles=(8, 8))
-                gamma_bgr = gamma_correction(frame_bgr, gamma=1.6)
+                med_s = filter_median(noisy_speck, k=params['k_med'])
+                blur_s = filter_blur(noisy_speck, k=params['k_blur'])
+                gauss_s = filter_gaussian(noisy_speck, k=params['k_gauss'], sigma=params['sigma_gauss'])
 
-                # Paneles
-                mask_bgr = to_bgr(fgMask_bin)
-                gray_bgr = to_bgr(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY))
-                orig_with_fps = put_fps(frame_bgr.copy(), fps)
+                # Filtro PyTorch (distinto al kernel de promedio 3x3 del repo base)
+                torch_g = filter_torch_gaussian(noisy_gauss)
+                torch_s = filter_torch_gaussian(noisy_speck)
 
-                h, w = orig_with_fps.shape[:2]
-                imgs = [orig_with_fps, mask_bgr, foreground_bgr, hist_eq_bgr, clahe_img_bgr, gamma_bgr]
-                mosaic = make_mosaic([ensure_size(to_bgr(i), (h, w)) for i in imgs], cols=3)
+                # Bordes (comparativa con y sin suavizado)
+                edges_raw = edges_canny(frame_bgr)
+                edges_gauss = edges_canny(gauss_g)  # mejor comportamiento tras suavizado
+                edges_sobel_raw = edges_sobel(frame_bgr)
+                edges_sobel_gauss = edges_sobel(gauss_s)
+
+                # Construir mosaicos comparativos (copyTo equivalente en Python con cv2.copyTo)
+                h, w = frame_bgr.shape[:2]
+                row1 = [
+                    label_image(frame_bgr, "Original"), 
+                    label_image(noisy_gauss, "Ruido Gauss"),
+                    label_image(noisy_speck, "Ruido Speckle"),
+                    label_image(med_g, "Mediana G"),
+                    label_image(blur_g, "Blur G")
+                    ]
+                row2 = [
+                    label_image(gauss_g, "Gauss G"),
+                    label_image(med_s, "Mediana S"),
+                    label_image(blur_s, "Blur S"),
+                    label_image(gauss_s, "Gauss S"),
+                    label_image(torch_g, "PyTorch G")
+                    ]
+                row3 = [
+                    label_image(torch_s, "PyTorch S"),
+                    label_image(edges_raw, "Canny Bordes Raw"),
+                    label_image(edges_gauss, "Canny Bordes Gauss"),
+                    label_image(edges_sobel_raw, "Sobel  Raw"),
+                    label_image(edges_sobel_gauss, "Sobel Gauss")
+                    ]
+               
+
+                # Unimos por filas (3 columnas)
+                mosaic = make_canvas_copyto(
+                    [to_bgr(x) for x in (row1 + row2 + row3 )], # + row4 + row5
+                    cols=5
+                )
+
+               
 
                 (flag, encodedImage) = cv2.imencode(".jpg", mosaic)
                 if not flag:
@@ -147,16 +246,35 @@ def video_capture():
                 print(e)
                 continue
 
+
 @app.route("/")
 def index():
-    return render_template("index.html")
-
+    # Leer parámetros de query con valores por defecto
+    g_mean = float(request.args.get('g_mean', 0.0))
+    g_std = float(request.args.get('g_std', 15.0))
+    s_var = float(request.args.get('s_var', 0.01))
+    k_med = int(request.args.get('k_med', 5))
+    k_blur = int(request.args.get('k_blur', 5))
+    k_gauss = int(request.args.get('k_gauss', 5))
+    sigma_gauss = float(request.args.get('sigma_gauss', 1.2))
+    return render_template("index.html",
+                           g_mean=g_mean, g_std=g_std, s_var=s_var,
+                           k_med=k_med, k_blur=k_blur, k_gauss=k_gauss, sigma_gauss=sigma_gauss)
 
 @app.route("/video_stream")
 def video_stream():
-    return Response(video_capture(),
+    # Pasar parámetros actuales al generador de vídeo
+    params = {
+        'g_mean': float(request.args.get('g_mean', 0.0)),
+        'g_std': float(request.args.get('g_std', 15.0)),
+        's_var': float(request.args.get('s_var', 0.01)),
+        'k_med': int(request.args.get('k_med', 5)),
+        'k_blur': int(request.args.get('k_blur', 5)),
+        'k_gauss': int(request.args.get('k_gauss', 5)),
+        'sigma_gauss': float(request.args.get('sigma_gauss', 1.2)),
+    }
+    return Response(video_capture(params),
                     mimetype="multipart/x-mixed-replace; boundary=frame")
 
 if __name__ == "__main__":
-    app.run(debug=False)
-
+    app.run(host="0.0.0.0", port=5000, debug=False)
