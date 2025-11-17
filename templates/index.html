@@ -9,7 +9,7 @@
                margin: 0;
                padding: 0;
                width: 100%;
-               height: 100vh;
+               min-height: 100vh;
                background-color: #080808;
                color: rgb(228, 224, 224);
                text-align: center;
@@ -29,6 +29,7 @@
           img.stream{
                max-width: 95vw;
                border: 1px solid #333;
+               margin-bottom: 20px;
           }
           img.header{
                max-width: 50%;
@@ -43,6 +44,7 @@
                display: flex;
                flex-wrap: wrap;
                justify-content: center;
+               align-items: flex-end;
                gap: 12px;
                max-width: 900px;
           }
@@ -59,77 +61,67 @@
                margin-bottom: 4px;
                color: #ccc;
           }
-          form.controls input {
+          form.controls input,
+          form.controls select {
                width: 100px;
                padding: 4px;
                background-color: #222;
                color: #eee;
                border: 1px solid #444;
                border-radius: 4px;
+               box-sizing: border-box;
           }
           form.controls button {
                padding: 8px 16px;
+               height: 31px;
                background-color: #333;
                color: #eee;
                border: none;
                border-radius: 6px;
                cursor: pointer;
+               margin-bottom: 8px;
           }
           form.controls button:hover {
                background-color: #555;
           }
 
       </style>
-     <title>ESP32-CAM | Video Streaming</title>
+     <title>Aplicación Web| Imagenes Médicas</title>
 </head>
 <body class="container">
      <header>
-          <h2>ESP32-CAM | Ruido Gaussiano y Speckle + Filtros</h2>
-          <div class="note">Paneles: Original, Ruido Gaussiano, Ruido Speckle, Mediana, Blur, Gaussiano, PyTorch, Bordes Canny y Sobel.</div>
+          <h2>Flask| Operaciones Morfológicas en Imágenes Médicas</h2>
+          <div class="note">Paneles: Paneles: Original, Erosión, Dilatación, Top Hat, Black Hat, Realce (Orig + T-B)</div>
           <div class="containerHeader">
                <!-- Imagen estática cargada desde /static/Header.webp -->
                <img src="{{ url_for('static', filename='Header.webp') }}" alt="Image header" class="header">
           </div>
      </header>
 
-     <!-- Formulario de parámetros -->
      <form method="get" action="{{ url_for('index') }}" class="controls">
+          
           <div>
-               <label>Gauss μ:</label>
-               <input type="number" step="0.1" name="g_mean" value="{{ g_mean }}">
+               <label for="img_name">Seleccionar Imagen:</label>
+               <select id="img_name" name="img_name">
+                    <option value="ct_scan.png" {% if img_name == 'ct_scan.png' %}selected{% endif %}>CT Scan</option>
+                    <option value="x_ray.png" {% if img_name == 'x_ray.png' %}selected{% endif %}>X-Ray</option>
+                    <option value="angiogram.png" {% if img_name == 'angiogram.png' %}selected{% endif %}>Angiograma</option>
+               </select>
           </div>
+          
           <div>
-               <label>Gauss σ:</label>
-               <input type="number" step="0.1" name="g_std" value="{{ g_std }}">
+               <label for="k_size">Tamaño Kernel (impar):</label>
+               <input type="number" id="k_size" name="k_size" value="{{ k_size }}" min="3" step="2">
           </div>
-          <div>
-               <label>Speckle var:</label>
-               <input type="number" step="0.0001" name="s_var" value="{{ s_var }}">
-          </div>
-          <div>
-               <label>Kernel mediana:</label>
-               <input type="number" name="k_med" value="{{ k_med }}">
-          </div>
-          <div>
-               <label>Kernel blur:</label>
-               <input type="number" name="k_blur" value="{{ k_blur }}">
-          </div>
-          <div>
-               <label>Kernel gauss:</label>
-               <input type="number" name="k_gauss" value="{{ k_gauss }}">
-          </div>
-          <div>
-               <label>Sigma gauss:</label>
-               <input type="number" step="0.1" name="sigma_gauss" value="{{ sigma_gauss }}">
-          </div>
+          
           <button type="submit">Actualizar</button>
      </form>
-     <!-- Stream de vídeo procesado -->
+
      <div class="container">
-          <img src="{{ url_for('video_stream', 
-               g_mean=g_mean, g_std=g_std, s_var=s_var, 
-               k_med=k_med, k_blur=k_blur, k_gauss=k_gauss, sigma_gauss=sigma_gauss) }}" 
-               alt="Video stream" class="stream">
+          <img src="{{ url_for('morph_stream', 
+               img_name=img_name, 
+               k_size=k_size) }}" 
+               alt="Procesamiento Morfológico" class="stream">
      </div>
 </body>
 </html>
